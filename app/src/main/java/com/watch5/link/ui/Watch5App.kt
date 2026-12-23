@@ -29,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.watch5.link.data.Watch5UiState
 import com.watch5.link.protocol.ScannedWatch
+import com.watch5.link.protocol.SmartSchedules
 import com.watch5.link.protocol.UnitSystem
 import com.watch5.link.protocol.UserProfile
 
@@ -39,6 +40,7 @@ fun Watch5App(
     appVersion: String,
     onToggleTheme: () -> Unit,
     onSelectUnits: (UnitSystem) -> Unit,
+    onToggleSmartHybrid: () -> Unit,
     onRequestBlePermissionsAndScan: () -> Unit,
     onStopScan: () -> Unit,
     onConnectWatch: (ScannedWatch) -> Unit,
@@ -50,6 +52,8 @@ fun Watch5App(
     onRequestHealthPermissions: () -> Unit,
     onSyncTime: () -> Unit,
     onFindWatch: () -> Unit,
+    onSyncWeather: () -> Unit,
+    onUpdateSchedules: (SmartSchedules) -> Unit,
     onSaveProfile: (UserProfile) -> Unit,
     onAddAlarm: (Int, Int) -> Unit,
     onToggleAlarm: (Int) -> Unit,
@@ -67,7 +71,20 @@ fun Watch5App(
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showDebugInspector by remember { mutableStateOf(false) }
+    var showUpdateWindow by remember { mutableStateOf(false) }
     val tabTitles = listOf("Real-link", "Device", "Profile", "Settings")
+
+    // Dedicated full-window Morphe-style Update & Changelog screen
+    if (showUpdateWindow) {
+        UpdateScreen(
+            state = state,
+            appVersion = appVersion,
+            onRetry = onCheckForUpdates,
+            onDownload = onDownloadUpdate,
+            onBack = { showUpdateWindow = false }
+        )
+        return
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -166,6 +183,8 @@ fun Watch5App(
                         onBind = onBind,
                         onSyncTime = onSyncTime,
                         onFindWatch = onFindWatch,
+                        onSyncWeather = onSyncWeather,
+                        onUpdateSchedules = onUpdateSchedules,
                         onAddAlarm = onAddAlarm,
                         onToggleAlarm = onToggleAlarm,
                         onRemoveAlarm = onRemoveAlarm,
@@ -182,8 +201,17 @@ fun Watch5App(
                         appVersion = appVersion,
                         onToggleTheme = onToggleTheme,
                         onSelectUnits = onSelectUnits,
-                        onCheckForUpdates = onCheckForUpdates,
-                        onDownloadUpdate = onDownloadUpdate,
+                        onToggleSmartHybrid = onToggleSmartHybrid,
+                        onOpenUpdateWindow = {
+                            showUpdateWindow = true
+                            onCheckForUpdates()
+                        },
+                        onOpenChangelogWindow = {
+                            showUpdateWindow = true
+                            if (state.releaseHistory.isEmpty()) {
+                                onCheckForUpdates()
+                            }
+                        },
                         onUnlockDeveloperDebug = onUnlockDeveloperDebug,
                         onOpenDebugInspector = { showDebugInspector = true },
                         onOpenUrl = onOpenUrl

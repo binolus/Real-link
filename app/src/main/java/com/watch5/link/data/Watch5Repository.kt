@@ -2,7 +2,10 @@ package com.watch5.link.data
 
 import android.content.ComponentName
 import android.content.Context
+import android.media.AudioManager
+import android.media.RingtoneManager
 import android.provider.Settings
+import android.view.KeyEvent
 import com.watch5.link.ble.Watch5BleClient
 import com.watch5.link.health.HealthConnectManager
 import com.watch5.link.health.HealthConnectStatus
@@ -13,6 +16,7 @@ import com.watch5.link.protocol.LiveHealthSnapshot
 import com.watch5.link.protocol.PacketLogEntry
 import com.watch5.link.protocol.ReleaseEntry
 import com.watch5.link.protocol.ScannedWatch
+import com.watch5.link.protocol.SmartSchedules
 import com.watch5.link.protocol.UnitSystem
 import com.watch5.link.protocol.UpdateInfo
 import com.watch5.link.protocol.UserProfile
@@ -20,7 +24,10 @@ import com.watch5.link.protocol.VeryFitCodec
 import com.watch5.link.protocol.Watch5Uuids
 import com.watch5.link.protocol.WatchAlarm
 import com.watch5.link.protocol.WatchDeviceInfo
+import com.watch5.link.service.Watch5KeepAliveService
 import com.watch5.link.update.GitHubUpdateChecker
+import com.watch5.link.weather.WeatherSnapshot
+import com.watch5.link.weather.WeatherSyncClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +52,10 @@ data class Watch5UiState(
     val healthConnectGranted: Boolean = false,
     val lastHealthSyncMessage: String? = null,
     val profile: UserProfile = UserProfile(),
+    val schedules: SmartSchedules = SmartSchedules(),
+    val smartHybridEnabled: Boolean = false,
+    val weather: WeatherSnapshot? = null,
+    val isSyncingWeather: Boolean = false,
     val unitSystem: UnitSystem = UnitSystem.METRIC,
     val alarms: List<WatchAlarm> = emptyList(),
     val notificationAccessEnabled: Boolean = false,
@@ -128,6 +139,13 @@ class Watch5Repository private constructor(private val context: Context) {
             ?.replace(" (OS GATT)", "")
             ?.replace(" (Paired)", "")
         val darkTheme = prefs.getBoolean("dark_theme", true)
+        val smartHybrid = prefs.getBoolean("smart_hybrid", false)
+        val schedules = SmartSchedules(
+            dndEnabled = prefs.getBoolean("sched_dnd", false),
+            raiseToWakeEnabled = prefs.getBoolean("sched_rtw", true),
+            sedentaryEnabled = prefs.getBoolean("sched_sedentary", false),
+            drinkWaterEnabled = prefs.getBoolean("sched_water", false)
+        )
         val debugUnlocked = prefs.getBoolean("debug_unlocked", false)
         val githubRepo = prefs.getString("github_repo", "binolus/Real-link") ?: "binolus/Real-link"
         val unitSystem = if (prefs.getString("unit_system", "METRIC") == "IMPERIAL") {
@@ -159,6 +177,8 @@ class Watch5Repository private constructor(private val context: Context) {
             pairedAddress = pairedAddress,
             pairedName = pairedName,
             profile = profile,
+            schedules = schedules,
+            smartHybridEnabled = smartHybrid,
             unitSystem = unitSystem,
             darkTheme = darkTheme,
             developerDebugUnlocked = debugUnlocked,
@@ -207,6 +227,50 @@ class Watch5Repository private constructor(private val context: Context) {
     fun setUnitSystem(unit: UnitSystem) {
         prefs.edit().putString("unit_system", unit.name).apply()
         _state.update { it.copy(unitSystem = unit) }
+    }
+
+    fun toggleSmartHybrid() {
+        val next = !_state.value.smartHybridEnabled
+        prefs.edit().putBoolean("smart_hybrid", next).apply()
+        _state.update { it.copy(smartHybridEnabled = next) }
+        if (next) {
+            Watch5KeepAliveService.start(context)
+        } else {
+            Watch5KeepAliveService.stop(context)
+        }
+    }
+
+    suspend fun syncWeatherToWatch() {
+        _state.update { it.copy(isSyncingWeather = true) }
+        val res = WeatherSyncClient.fetchCurrentWeather()
+        res.fold(
+            onSuccess = { snap ->
+                _state.update { it.copy(isSyncingWeather = false, weather = snap, statusBanner = "Weather synced: ${snap.currentTempC}°C ${snap.conditionLabel}") }
+                if (_state.value.connectionState == ConnectionState.CONNECTED) {
+                    val vType = WeatherSyncClient.wmoToVeryFitType(snap.wmoCode)
+                    writeNormal(VeryFitCodec.setWeather(snap.currentTempC, snap.maxTempC, snap.minTempC, vType), "V2 Weather")
+                }
+            },
+            onFailure = { err ->
+                _state.update { it.copy(isSyncingWeather = false, errorMessage = err.message ?: "Weather sync failed") }
+            }
+        )
+    }
+
+    fun updateSchedules(next: SmartSchedules) {
+        prefs.edit()
+            .putBoolean("sched_dnd", next.dndEnabled)
+            .putBoolean("sched_rtw", next.raiseToWakeEnabled)
+            .putBoolean("sched_sedentary", next.sedentaryEnabled)
+            .putBoolean("sched_water", next.drinkWaterEnabled)
+            .apply()
+        _state.update { it.copy(schedules = next) }
+        if (_state.value.connectionState == ConnectionState.CONNECTED) {
+            writeNormal(VeryFitCodec.setDoNotDisturb(next.dndEnabled, next.dndStartHour, next.dndEndHour), "V2 DND")
+            writeNormal(VeryFitCodec.setRaiseToWake(next.raiseToWakeEnabled), "V2 RaiseToWake")
+            writeNormal(VeryFitCodec.setSedentaryReminder(next.sedentaryEnabled, next.sedentaryIntervalMin), "V2 Sedentary")
+            writeNormal(VeryFitCodec.setDrinkWaterReminder(next.drinkWaterEnabled, next.drinkWaterIntervalMin), "V2 DrinkWater")
+        }
     }
 
     fun unlockDeveloperDebug() {
@@ -543,6 +607,35 @@ class Watch5Repository private constructor(private val context: Context) {
             if (info != null) {
                 _state.update { it.copy(deviceInfo = info, batteryPercent = info.batteryPercent) }
                 return
+            }
+
+            // Watch -> Phone control events (0x07): Music control & Find Phone
+            if (decoded.size >= 3 && decoded[0] == 0x07.toByte()) {
+                handleWatchControlEvent(decoded[1], decoded[2])
+            }
+        }
+    }
+
+    private fun handleWatchControlEvent(key: Byte, action: Byte) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        when (key.toInt() and 0xFF) {
+            0x01 -> { // Music control from watch
+                val keyCode = when (action.toInt() and 0xFF) {
+                    0x01 -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    0x02 -> KeyEvent.KEYCODE_MEDIA_NEXT
+                    0x03 -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    else -> null
+                }
+                if (keyCode != null) {
+                    am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                    am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                }
+            }
+            0x02 -> { // Find Phone from watch
+                runCatching {
+                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                    RingtoneManager.getRingtone(context, uri)?.play()
+                }
             }
         }
     }

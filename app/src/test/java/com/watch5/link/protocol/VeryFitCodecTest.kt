@@ -119,8 +119,21 @@ class VeryFitCodecTest {
 
     @Test
     fun githubVersionComparisonDetectsNewerReleases() {
-        assertTrue(com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.2.0", "0.1.0"))
-        assertTrue(com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.1.1", "0.1.0"))
-        assertEquals(false, com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.1.0", "0.1.0"))
+        assertTrue(com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.3.0", "0.2.0"))
+        assertTrue(com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.2.1", "0.2.0"))
+        assertEquals(false, com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.3.0", "0.3.0"))
+    }
+
+    @Test
+    fun weatherAndSchedulesEncodeValidV2Frames() {
+        val weather = VeryFitCodec.setWeather(30, 33, 25, com.watch5.link.weather.WeatherSyncClient.wmoToVeryFitType(0))
+        assertEquals(VeryFitCodec.V2_FRAME_SIZE, weather.size)
+        assertEquals(VeryFitCodec.CMD_SET_CONFIG, weather[0])
+        assertEquals(0x22.toByte(), weather[1])
+        assertEquals(130.toByte(), weather[3]) // 30 + 100
+
+        val dnd = VeryFitCodec.setDoNotDisturb(true, 22, 7)
+        assertEquals(0x29.toByte(), dnd[1])
+        assertEquals(0xAA.toByte(), dnd[2])
     }
 }

@@ -173,6 +173,57 @@ object VeryFitCodec {
     fun findWatch(start: Boolean = true): ByteArray =
         buildV2Frame(CMD_CONTROL, 0x02, byteArrayOf(if (start) 0x01 else 0x00))
 
+    fun setWeather(tempC: Int, maxC: Int, minC: Int, weatherType: Byte): ByteArray {
+        val payload = byteArrayOf(
+            weatherType,
+            (tempC + 100).coerceIn(0, 255).toByte(),
+            (maxC + 100).coerceIn(0, 255).toByte(),
+            (minC + 100).coerceIn(0, 255).toByte(),
+            0x00 // humidity placeholder
+        )
+        return buildV2Frame(CMD_SET_CONFIG, 0x22, payload)
+    }
+
+    fun setDoNotDisturb(enabled: Boolean, startHour: Int, endHour: Int): ByteArray {
+        val payload = byteArrayOf(
+            if (enabled) 0xAA.toByte() else 0x55,
+            startHour.coerceIn(0, 23).toByte(),
+            0x00,
+            endHour.coerceIn(0, 23).toByte(),
+            0x00
+        )
+        return buildV2Frame(CMD_SET_CONFIG, 0x29, payload)
+    }
+
+    fun setRaiseToWake(enabled: Boolean): ByteArray =
+        buildV2Frame(CMD_SET_CONFIG, 0x28, byteArrayOf(if (enabled) 0xAA.toByte() else 0x55, 0x03))
+
+    fun setSedentaryReminder(enabled: Boolean, intervalMin: Int): ByteArray =
+        buildV2Frame(
+            CMD_SET_CONFIG,
+            0x20,
+            byteArrayOf(
+                0x09, 0x00, // 09:00 start
+                0x15, 0x00, // 21:00 end
+                intervalMin.coerceIn(15, 180).toByte(),
+                0x00,
+                if (enabled) 0x7F else 0x00 // all days or off
+            )
+        )
+
+    fun setDrinkWaterReminder(enabled: Boolean, intervalMin: Int): ByteArray =
+        buildV2Frame(
+            CMD_SET_CONFIG,
+            0x36,
+            byteArrayOf(
+                if (enabled) 0xAA.toByte() else 0x55,
+                0x08, 0x00, // 08:00 start
+                0x15, 0x00, // 21:00 end
+                intervalMin.coerceIn(15, 240).toByte(),
+                0x7F
+            )
+        )
+
     fun buildNotificationFrames(appType: Byte, title: String, body: String): List<ByteArray> {
         val titleBytes = title.take(24).toByteArray(Charsets.UTF_8)
         val bodyBytes = body.take(80).toByteArray(Charsets.UTF_8)

@@ -64,6 +64,17 @@ data class UserProfile(
     val calorieGoalKcal: Int = 400
 )
 
+data class SmartSchedules(
+    val dndEnabled: Boolean = false,
+    val dndStartHour: Int = 22,
+    val dndEndHour: Int = 7,
+    val raiseToWakeEnabled: Boolean = true,
+    val sedentaryEnabled: Boolean = false,
+    val sedentaryIntervalMin: Int = 60,
+    val drinkWaterEnabled: Boolean = false,
+    val drinkWaterIntervalMin: Int = 90
+)
+
 data class WatchAlarm(
     val id: Int,
     val hour: Int,

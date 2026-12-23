@@ -56,6 +56,8 @@ fun DeviceScreen(
     onBind: () -> Unit,
     onSyncTime: () -> Unit,
     onFindWatch: () -> Unit,
+    onSyncWeather: () -> Unit,
+    onUpdateSchedules: (com.watch5.link.protocol.SmartSchedules) -> Unit,
     onAddAlarm: (Int, Int) -> Unit,
     onToggleAlarm: (Int) -> Unit,
     onRemoveAlarm: (Int) -> Unit,
@@ -263,6 +265,56 @@ fun DeviceScreen(
                         Text("Find Watch")
                     }
                 }
+                OutlinedButton(
+                    onClick = onSyncWeather,
+                    enabled = !state.isSyncingWeather,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                ) {
+                    val weatherLabel = state.weather?.let { "Sync Weather (${it.currentTempC}°C ${it.conditionLabel})" }
+                        ?: if (state.isSyncingWeather) "Fetching Weather..." else "Sync Weather to Watch"
+                    Text(weatherLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // Smart Schedules (DND, Raise-to-Wake, Sedentary, Drink Water)
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            val s = state.schedules
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Smart Schedules", style = MaterialTheme.typography.titleMedium)
+                ScheduleSwitchRow(
+                    title = "Do Not Disturb (22:00 - 07:00)",
+                    checked = s.dndEnabled,
+                    onCheckedChange = { onUpdateSchedules(s.copy(dndEnabled = it)) }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                ScheduleSwitchRow(
+                    title = "Raise to Wake",
+                    checked = s.raiseToWakeEnabled,
+                    onCheckedChange = { onUpdateSchedules(s.copy(raiseToWakeEnabled = it)) }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                ScheduleSwitchRow(
+                    title = "Sedentary Reminder (60 min)",
+                    checked = s.sedentaryEnabled,
+                    onCheckedChange = { onUpdateSchedules(s.copy(sedentaryEnabled = it)) }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                ScheduleSwitchRow(
+                    title = "Drink Water Reminder (90 min)",
+                    checked = s.drinkWaterEnabled,
+                    onCheckedChange = { onUpdateSchedules(s.copy(drinkWaterEnabled = it)) }
+                )
             }
         }
 
@@ -423,6 +475,28 @@ fun DeviceScreen(
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun ScheduleSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier.weight(1f)
+        )
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
