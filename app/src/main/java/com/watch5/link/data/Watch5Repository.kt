@@ -12,6 +12,7 @@ import com.watch5.link.health.HealthConnectStatus
 import com.watch5.link.notifications.WatchNotificationService
 import com.watch5.link.protocol.AppNotificationFilter
 import com.watch5.link.protocol.ConnectionState
+import com.watch5.link.protocol.DailyHealthRecord
 import com.watch5.link.protocol.LiveHealthSnapshot
 import com.watch5.link.protocol.PacketLogEntry
 import com.watch5.link.protocol.ReleaseEntry
@@ -24,6 +25,7 @@ import com.watch5.link.protocol.VeryFitCodec
 import com.watch5.link.protocol.Watch5Uuids
 import com.watch5.link.protocol.WatchAlarm
 import com.watch5.link.protocol.WatchDeviceInfo
+import com.watch5.link.protocol.WorkoutRecord
 import com.watch5.link.service.Watch5KeepAliveService
 import com.watch5.link.update.GitHubUpdateChecker
 import com.watch5.link.weather.WeatherSnapshot
@@ -46,6 +48,8 @@ data class Watch5UiState(
     val deviceInfo: WatchDeviceInfo? = null,
     val batteryPercent: Int? = null,
     val health: LiveHealthSnapshot = LiveHealthSnapshot(),
+    val dailyHistory: List<DailyHealthRecord> = emptyList(),
+    val workouts: List<WorkoutRecord> = emptyList(),
     val isSyncingWatch: Boolean = false,
     val isSyncingHealthConnect: Boolean = false,
     val healthConnectStatus: HealthConnectStatus = HealthConnectStatus.UNAVAILABLE,
@@ -87,6 +91,7 @@ private fun defaultFilters(): List<AppNotificationFilter> = listOf(
 class Watch5Repository private constructor(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("watch5_link_prefs", Context.MODE_PRIVATE)
+    private val historyDb = Watch5HistoryDb(context)
     val healthConnect = HealthConnectManager(context)
     private val updateChecker = GitHubUpdateChecker(context)
 
@@ -174,6 +179,19 @@ class Watch5Repository private constructor(private val context: Context) {
         val filters = defaultFilters().map { f ->
             f.copy(enabled = prefs.getBoolean("filter_${f.packageName}", f.enabled))
         }
+        val initialHealth = LiveHealthSnapshot(
+            steps = savedSteps,
+            heartRateBpm = savedHr,
+            distanceMeters = savedDist,
+            activeMinutes = savedActive,
+            caloriesKcal = savedCal,
+            updatedAt = savedTs
+        )
+        if (initialHealth.hasAnyMetric) {
+            runCatching { historyDb.upsertTodaySnapshot(initialHealth) }
+        }
+        val dailyHistory = runCatching { historyDb.getRecentDailyHistory(30) }.getOrDefault(emptyList())
+        val workouts = runCatching { historyDb.getRecentWorkouts(20) }.getOrDefault(emptyList())
         return Watch5UiState(
             pairedAddress = pairedAddress,
             pairedName = pairedName,
@@ -185,14 +203,9 @@ class Watch5Repository private constructor(private val context: Context) {
             developerDebugUnlocked = debugUnlocked,
             githubRepo = githubRepo,
             appFilters = filters,
-            health = LiveHealthSnapshot(
-                steps = savedSteps,
-                heartRateBpm = savedHr,
-                distanceMeters = savedDist,
-                activeMinutes = savedActive,
-                caloriesKcal = savedCal,
-                updatedAt = savedTs
-            ),
+            health = initialHealth,
+            dailyHistory = dailyHistory,
+            workouts = workouts,
             healthConnectStatus = healthConnect.checkStatus(),
             notificationAccessEnabled = isNotificationListenerEnabled()
         )
@@ -207,6 +220,11 @@ class Watch5Repository private constructor(private val context: Context) {
             h.caloriesKcal?.let { putInt("last_cal", it) }
             h.updatedAt?.let { putLong("last_updated_ms", it.toEpochMilli()) }
         }.apply()
+        runCatching {
+            historyDb.upsertTodaySnapshot(h)
+            val refreshed = historyDb.getRecentDailyHistory(30)
+            _state.update { it.copy(dailyHistory = refreshed) }
+        }
     }
 
     fun refreshSystemStatuses(healthConnectGranted: Boolean) {
@@ -413,8 +431,13 @@ class Watch5Repository private constructor(private val context: Context) {
     }
 
     private fun writeHealth(plainFrame: ByteArray, note: String) {
-        val encoded = VeryFitCodec.applyXorMask(plainFrame)
-        bleClient.enqueueWrite(Watch5Uuids.CHAR_NORMAL_WRITE, encoded, "$note (V3 XOR57)")
+        val maxChunk = (bleClient.negotiatedMtu - 3).coerceAtLeast(20)
+        val chunks = VeryFitCodec.splitV3ForMtu(plainFrame, maxChunk)
+        chunks.forEachIndexed { idx, chunk ->
+            val encoded = VeryFitCodec.applyXorMask(chunk)
+            val label = if (chunks.size > 1) "$note #${idx + 1}/${chunks.size}" else note
+            bleClient.enqueueWrite(Watch5Uuids.CHAR_NORMAL_WRITE, encoded, "$label (V3 XOR57)")
+        }
     }
 
     fun sendBind() = writeNormal(VeryFitCodec.requestBind(), "V2 Bind")
@@ -538,18 +561,46 @@ class Watch5Repository private constructor(private val context: Context) {
         writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_HR, v3Seq++), "V3 HR")
         writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_SPO2, v3Seq++), "V3 SpO2")
         writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_SLEEP, v3Seq++), "V3 Sleep")
+        writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_ACTIVITY, v3Seq++), "V3 Workout")
+        writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_GPS, v3Seq++), "V3 GPS")
     }
 
     suspend fun syncToHealthConnect() {
         _state.update { it.copy(isSyncingHealthConnect = true, lastHealthSyncMessage = null) }
-        val result = healthConnect.syncSnapshot(_state.value.health)
+        val pushResult = healthConnect.syncSnapshot(_state.value.health, _state.value.workouts)
+        val pullResult = healthConnect.pullExternalData()
+
+        var importedWorkouts = 0
+        var importedWeight: Int? = null
+        pullResult.onSuccess { ext ->
+            ext.latestWeightKg?.let { kg ->
+                if (kg != _state.value.profile.weightKg) {
+                    saveProfileLocal(_state.value.profile.copy(weightKg = kg))
+                    importedWeight = kg
+                }
+            }
+            if (ext.externalWorkouts.isNotEmpty()) {
+                ext.externalWorkouts.forEach { runCatching { historyDb.upsertWorkout(it) } }
+                importedWorkouts = ext.externalWorkouts.size
+                val refreshed = runCatching { historyDb.getRecentWorkouts(20) }.getOrDefault(_state.value.workouts)
+                _state.update { it.copy(workouts = refreshed) }
+            }
+        }
+
+        val message = pushResult.fold(
+            onSuccess = { pushed ->
+                buildString {
+                    append("Upserted $pushed record(s) to Health Connect")
+                    if (importedWorkouts > 0) append(" · Imported $importedWorkouts workout(s)")
+                    importedWeight?.let { append(" · Weight ${it}kg synced") }
+                }
+            },
+            onFailure = { err -> err.message ?: "Health Connect sync failed" }
+        )
         _state.update {
             it.copy(
                 isSyncingHealthConnect = false,
-                lastHealthSyncMessage = result.fold(
-                    onSuccess = { count -> "Synced $count record(s) to Health Connect" },
-                    onFailure = { err -> err.message ?: "Health Connect sync failed" }
-                )
+                lastHealthSyncMessage = message
             )
         }
     }
@@ -593,10 +644,13 @@ class Watch5Repository private constructor(private val context: Context) {
     }
 
     private fun sendNotificationToWatch(appType: Byte, title: String, body: String) {
-        val frames = VeryFitCodec.buildNotificationFrames(appType, title, body)
-        frames.forEachIndexed { idx, frame ->
-            writeNormal(frame, "V2 Notice #${idx + 1}")
-        }
+        val v3Notice = VeryFitCodec.buildV3NoticeMessage(
+            evtType = appType.toInt() and 0xFF,
+            contact = title.ifBlank { "Real-link" },
+            body = body.ifBlank { title },
+            seq = v3Seq++
+        )
+        writeHealth(v3Notice, "V3 Notice")
     }
 
     fun sendCustomHex(hex: String, useHealthChannel: Boolean): Boolean {
@@ -726,7 +780,36 @@ class Watch5Repository private constructor(private val context: Context) {
                 }
             }
             VeryFitCodec.V3_HEALTH_SLEEP -> {
-                _state.update { it.copy(isSyncingWatch = false) }
+                val sleep = VeryFitCodec.parseV3SleepPayload(v3.payload)
+                _state.update { current ->
+                    val nextHealth = if (sleep != null) {
+                        current.health.copy(
+                            sleepMinutes = sleep.totalMinutes,
+                            deepSleepMinutes = sleep.deepMinutes,
+                            lightSleepMinutes = sleep.lightMinutes,
+                            remSleepMinutes = sleep.remMinutes,
+                            updatedAt = Instant.now()
+                        ).also { persistHealth(it) }
+                    } else current.health
+                    current.copy(isSyncingWatch = false, health = nextHealth)
+                }
+            }
+            VeryFitCodec.V3_HEALTH_ACTIVITY -> {
+                VeryFitCodec.parseV3WorkoutPayload(v3.payload)?.let { workout ->
+                    runCatching { historyDb.upsertWorkout(workout) }
+                    val refreshed = runCatching { historyDb.getRecentWorkouts(20) }.getOrDefault(_state.value.workouts)
+                    _state.update { it.copy(isSyncingWatch = false, workouts = refreshed) }
+                } ?: _state.update { it.copy(isSyncingWatch = false) }
+            }
+            VeryFitCodec.V3_HEALTH_GPS -> {
+                val points = VeryFitCodec.parseV3GpsPayload(v3.payload)
+                if (points.isNotEmpty()) {
+                    runCatching { historyDb.attachGpsToLatestWatchWorkout(points) }
+                    val refreshed = runCatching { historyDb.getRecentWorkouts(20) }.getOrDefault(_state.value.workouts)
+                    _state.update { it.copy(isSyncingWatch = false, workouts = refreshed) }
+                } else {
+                    _state.update { it.copy(isSyncingWatch = false) }
+                }
             }
         }
     }

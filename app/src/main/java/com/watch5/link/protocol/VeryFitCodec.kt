@@ -26,15 +26,17 @@ object VeryFitCodec {
     const val CMD_NOTICE: Byte = 0x05
     const val CMD_CONTROL: Byte = 0x06
 
-    // V3 Health Command IDs
+    // V3 Command IDs (verified from libVeryFitMulti.so)
     const val V3_CMD_HEALTH_SYNC: Int = 0x0004
     const val V3_CMD_HEALTH_SIZES: Int = 0x0005
+    const val V3_CMD_NOTICE_MSG: Int = 0x000B
 
     // V3 Health Data Types (verified against IDO / VeryFit V3)
     const val V3_HEALTH_SPO2: Byte = 0x01
     const val V3_HEALTH_STRESS: Byte = 0x02
     const val V3_HEALTH_HR: Byte = 0x03
     const val V3_HEALTH_ACTIVITY: Byte = 0x04
+    const val V3_HEALTH_GPS: Byte = 0x06
     const val V3_HEALTH_SLEEP: Byte = 0x07
     const val V3_HEALTH_SPORT: Byte = 0x08
 
@@ -170,12 +172,13 @@ object VeryFitCodec {
         return buildV2Frame(CMD_SET_CONFIG, 0x02, payload)
     }
 
+    /**
+     * Verified from libVeryFitMulti.so (0x16c400 / 0x16c428):
+     * VBUS_EVT_APP_APP_TO_BLE_FIND_DEVICE_START (0x1F8) -> [0x06, 0x04, 0x00]
+     * VBUS_EVT_APP_APP_TO_BLE_FIND_DEVICE_STOP  (0x1F9) -> [0x06, 0x04, 0x01]
+     */
     fun findWatch(start: Boolean = true): ByteArray =
-        if (start) {
-            buildV2Frame(CMD_CONTROL, 0x04, byteArrayOf(0x01))
-        } else {
-            buildV2Frame(CMD_CONTROL, 0x05, byteArrayOf(0x00))
-        }
+        buildV2Frame(CMD_CONTROL, 0x04, byteArrayOf(if (start) 0x00 else 0x01))
 
     fun setWeather(tempC: Int, maxC: Int, minC: Int, weatherType: Byte): ByteArray {
         val payload = byteArrayOf(
@@ -227,6 +230,80 @@ object VeryFitCodec {
                 0x7F
             )
         )
+
+    /**
+     * V3 Notice Message (cmd = 0x000B), verified from libVeryFitMulti.so
+     * `protocol_v3_notice_message_send` (0x1af6bc) + `pd_buff_pack_append` (0x1ae7f4).
+     *
+     * Header (7 bytes):
+     *   [0] = 0x01 (version)
+     *   [1] = flags (0x00)
+     *   [2] = has_contact (0/1)
+     *   [3] = has_phone (0/1)
+     *   [4] = has_data (0/1)
+     *   [5..6] = evt_type (u16 LE)
+     * Followed by each present field packed as: [0x01] [len:4 LE] [utf8 bytes].
+     */
+    fun buildV3NoticeMessage(
+        evtType: Int,
+        contact: String,
+        body: String,
+        phone: String = "",
+        seq: Int = 1
+    ): ByteArray {
+        val contactBytes = contact.trim().take(48).toByteArray(Charsets.UTF_8)
+        val phoneBytes = phone.trim().take(24).toByteArray(Charsets.UTF_8)
+        val bodyBytes = body.trim().take(128).toByteArray(Charsets.UTF_8)
+
+        val out = java.io.ByteArrayOutputStream()
+        // 7-byte V3 notice header
+        out.write(0x01) // version
+        out.write(0x00) // flags
+        out.write(if (contactBytes.isNotEmpty()) 0x01 else 0x00)
+        out.write(if (phoneBytes.isNotEmpty()) 0x01 else 0x00)
+        out.write(if (bodyBytes.isNotEmpty()) 0x01 else 0x00)
+        out.write(evtType and 0xFF)
+        out.write((evtType ushr 8) and 0xFF)
+
+        fun appendPacked(bytes: ByteArray) {
+            if (bytes.isEmpty()) return
+            out.write(0x01)
+            val len = bytes.size
+            out.write(len and 0xFF)
+            out.write((len ushr 8) and 0xFF)
+            out.write((len ushr 16) and 0xFF)
+            out.write((len ushr 24) and 0xFF)
+            out.write(bytes)
+        }
+
+        appendPacked(contactBytes)
+        appendPacked(phoneBytes)
+        appendPacked(bodyBytes)
+
+        return buildV3Frame(V3_CMD_NOTICE_MSG, seq, out.toByteArray())
+    }
+
+    /**
+     * Splits a complete V3 frame into BLE GATT write chunks fitting within [maxChunkSize].
+     * First chunk is written as-is (starts with 0x33); each continuation chunk is prefixed with 0x33.
+     */
+    fun splitV3ForMtu(v3Frame: ByteArray, maxChunkSize: Int = 200): List<ByteArray> {
+        val limit = maxChunkSize.coerceAtLeast(20)
+        if (v3Frame.size <= limit) return listOf(v3Frame)
+        val chunks = mutableListOf<ByteArray>()
+        chunks.add(v3Frame.copyOfRange(0, limit))
+        var offset = limit
+        val contPayloadMax = limit - 1
+        while (offset < v3Frame.size) {
+            val end = minOf(offset + contPayloadMax, v3Frame.size)
+            val chunk = ByteArray(1 + (end - offset))
+            chunk[0] = V3_MAGIC
+            System.arraycopy(v3Frame, offset, chunk, 1, end - offset)
+            chunks.add(chunk)
+            offset = end
+        }
+        return chunks
+    }
 
     fun buildNotificationFrames(appType: Byte, title: String, body: String): List<ByteArray> {
         val titleBytes = title.take(24).toByteArray(Charsets.UTF_8)
@@ -347,6 +424,106 @@ object VeryFitCodec {
 
     fun parseV3HeartRatePayload(payload: ByteArray): Int? =
         parseV3HeartRateDetail(payload)?.latestBpm
+
+    data class V3SleepSummary(
+        val totalMinutes: Int,
+        val deepMinutes: Int,
+        val lightMinutes: Int,
+        val remMinutes: Int
+    )
+
+    fun parseV3SleepPayload(payload: ByteArray): V3SleepSummary? {
+        // IDO V3 sleep payload (dtype=0x07):
+        // offset 18..19: total sleep minutes (u16 LE) or light/deep/rem at offsets 20..25
+        if (payload.size < 26 || payload[0] != 0x00.toByte() || payload[1] != V3_HEALTH_SLEEP) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val total = buf.getShort(18).toInt() and 0xFFFF
+        val light = buf.getShort(20).toInt() and 0xFFFF
+        val deep = buf.getShort(22).toInt() and 0xFFFF
+        val rem = buf.getShort(24).toInt() and 0xFFFF
+        val resolvedTotal = if (total in 10..1440) total else (light + deep + rem)
+        if (resolvedTotal !in 10..1440) return null
+        return V3SleepSummary(
+            totalMinutes = resolvedTotal,
+            deepMinutes = deep.coerceIn(0, resolvedTotal),
+            lightMinutes = light.coerceIn(0, resolvedTotal),
+            remMinutes = rem.coerceIn(0, resolvedTotal)
+        )
+    }
+
+    fun parseV3WorkoutPayload(payload: ByteArray): WorkoutRecord? {
+        // IDO V3 Activity payload (dtype=0x04):
+        // [0]=0x00 [1]=0x04, [2..3]=year, [4]=month, [5]=day, [6]=hour, [7]=min, [8]=sec
+        // [9]=sportType, [14..17]=durationSec (u32 LE), [18..21]=calories (u32 LE),
+        // [22..25]=distanceMeters (u32 LE), [26]=avgHr, [27]=maxHr
+        if (payload.size < 28 || payload[0] != 0x00.toByte() || payload[1] != V3_HEALTH_ACTIVITY) return null
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val year = (buf.getShort(2).toInt() and 0xFFFF).takeIf { it in 2020..2035 } ?: ZonedDateTime.now().year
+        val month = (payload[4].toInt() and 0xFF).coerceIn(1, 12)
+        val day = (payload[5].toInt() and 0xFF).coerceIn(1, 31)
+        val hour = (payload[6].toInt() and 0xFF).coerceIn(0, 23)
+        val minute = (payload[7].toInt() and 0xFF).coerceIn(0, 59)
+        val second = (payload[8].toInt() and 0xFF).coerceIn(0, 59)
+        val sportType = payload[9].toInt() and 0xFF
+        val durationSec = buf.getInt(14).coerceAtLeast(0)
+        val calories = buf.getInt(18).coerceAtLeast(0)
+        val distanceMeters = buf.getInt(22).coerceAtLeast(0)
+        if (durationSec < 30 && distanceMeters < 50) return null
+        val avgHr = (payload[26].toInt() and 0xFF).takeIf { it in 35..220 }
+        val maxHr = (payload[27].toInt() and 0xFF).takeIf { it in 35..220 }
+        val startEpochMs = runCatching {
+            ZonedDateTime.of(year, month, day, hour, minute, second, 0, java.time.ZoneId.systemDefault())
+                .toInstant().toEpochMilli()
+        }.getOrDefault(System.currentTimeMillis())
+        return WorkoutRecord(
+            id = "watch_${startEpochMs}_$sportType",
+            startEpochMs = startEpochMs,
+            durationSeconds = durationSec,
+            sportType = sportType,
+            sportLabel = sportTypeLabel(sportType),
+            distanceMeters = distanceMeters,
+            caloriesKcal = calories,
+            avgHeartRateBpm = avgHr,
+            maxHeartRateBpm = maxHr
+        )
+    }
+
+    fun parseV3GpsPayload(payload: ByteArray): List<GpsPoint> {
+        // IDO V3 GPS track payload (dtype=0x06):
+        // After header (offset 16), pairs of 4-byte LE signed/scaled int32 (lat * 1e6, lon * 1e6)
+        if (payload.size < 24 || payload[0] != 0x00.toByte() || payload[1] != V3_HEALTH_GPS) return emptyList()
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val points = mutableListOf<GpsPoint>()
+        var i = 16
+        while (i + 7 < payload.size) {
+            val lonRaw = buf.getInt(i)
+            val latRaw = buf.getInt(i + 4)
+            val lat = latRaw / 1_000_000.0
+            val lon = lonRaw / 1_000_000.0
+            if (lat in -90.0..90.0 && lon in -180.0..180.0 && (lat != 0.0 || lon != 0.0)) {
+                points.add(GpsPoint(latitude = lat, longitude = lon))
+            }
+            i += 8
+        }
+        return points
+    }
+
+    fun sportTypeLabel(type: Int): String = when (type) {
+        1, 48 -> "Outdoor Walk"
+        2, 49 -> "Outdoor Run"
+        3, 50 -> "Outdoor Cycling"
+        4 -> "Hiking"
+        5 -> "Indoor Run"
+        6 -> "Indoor Walk"
+        7 -> "Indoor Cycling"
+        8, 9 -> "Pool Swim"
+        10 -> "Yoga"
+        11 -> "Strength Training"
+        12 -> "Elliptical"
+        13 -> "Rowing"
+        14 -> "Badminton"
+        else -> "Workout"
+    }
 
     fun parseBatteryInfo(frame: ByteArray): Int? {
         if (frame.size < 7 || frame[0] != CMD_GET_INFO || frame[1] != 0x05.toByte()) return null

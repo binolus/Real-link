@@ -2,6 +2,7 @@ package com.watch5.link.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,21 +20,29 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.DirectionsRun
 import androidx.compose.material.icons.automirrored.outlined.DirectionsWalk
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Air
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.LocalFireDepartment
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,7 +62,9 @@ import com.watch5.link.health.HealthConnectStatus
 import com.watch5.link.protocol.ConnectionState
 import com.watch5.link.protocol.HeartRatePoint
 import com.watch5.link.protocol.UnitSystem
+import com.watch5.link.protocol.WorkoutRecord
 import com.watch5.link.ui.theme.RealLinkPalette
+import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -68,6 +79,26 @@ fun HealthScreen(
     val isConnected = state.connectionState == ConnectionState.CONNECTED
     val connectedColor = if (state.darkTheme) RealLinkPalette.ConnectedDark else RealLinkPalette.ConnectedLight
     val stepsAccent = if (state.darkTheme) RealLinkPalette.StepsGreenDark else RealLinkPalette.StepsGreen
+    var activeTrendMetric by remember { mutableStateOf<TrendMetric?>(null) }
+    var selectedWorkout by remember { mutableStateOf<WorkoutRecord?>(null) }
+
+    activeTrendMetric?.let { metric ->
+        HealthTrendSheet(
+            metric = metric,
+            history = state.dailyHistory,
+            darkTheme = state.darkTheme,
+            onDismiss = { activeTrendMetric = null }
+        )
+    }
+
+    selectedWorkout?.let { workout ->
+        WorkoutDetailSheet(
+            workout = workout,
+            unitSystem = state.unitSystem,
+            darkTheme = state.darkTheme,
+            onDismiss = { selectedWorkout = null }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -185,7 +216,10 @@ fun HealthScreen(
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .clickable { activeTrendMetric = TrendMetric.STEPS }
         ) {
             Column(
                 modifier = Modifier.padding(20.dp),
@@ -296,7 +330,10 @@ fun HealthScreen(
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .clickable { activeTrendMetric = TrendMetric.HEART_RATE }
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -375,7 +412,7 @@ fun HealthScreen(
             }
         }
 
-        // 2-Column Secondary Metrics: SpO2 & Sleep
+        // 2-Column Secondary Metrics: SpO2 & Sleep (tap for 7-day trend)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -385,7 +422,8 @@ fun HealthScreen(
                 tint = RealLinkPalette.Spo2Blue,
                 title = "SpO2",
                 value = state.health.spo2Percent?.let { "$it%" } ?: "--",
-                subtitle = if (state.health.spo2Percent != null) "Blood oxygen" else "No reading today",
+                subtitle = if (state.health.spo2Percent != null) "Tap for 7d trend" else "No reading today",
+                onClick = { activeTrendMetric = TrendMetric.SPO2 },
                 modifier = Modifier.weight(1f)
             )
             MetricTileCard(
@@ -393,9 +431,110 @@ fun HealthScreen(
                 tint = RealLinkPalette.SleepIndigo,
                 title = "Sleep",
                 value = state.health.sleepMinutes?.let { "${it / 60}h ${it % 60}m" } ?: "--",
-                subtitle = if (state.health.sleepMinutes != null) "Total rest" else "No sleep log",
+                subtitle = if (state.health.sleepMinutes != null) "Tap for 7d trend" else "No sleep log",
+                onClick = { activeTrendMetric = TrendMetric.SLEEP },
                 modifier = Modifier.weight(1f)
             )
+        }
+
+        // Recent Workouts & 5-GNSS GPS Sessions
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.DirectionsRun,
+                            contentDescription = null,
+                            tint = stepsAccent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text("Recent Workouts", style = MaterialTheme.typography.titleMedium)
+                    }
+                    if (state.workouts.isNotEmpty()) {
+                        Text(
+                            text = "${state.workouts.size} logged",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (state.workouts.isEmpty()) {
+                    Text(
+                        text = "Sync your watch or Health Connect to view workouts and 5-GNSS GPS routes here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    state.workouts.take(4).forEachIndexed { idx, w ->
+                        val dateStr = DateTimeFormatter.ofPattern("MMM d · HH:mm")
+                            .withZone(ZoneId.systemDefault())
+                            .format(Instant.ofEpochMilli(w.startEpochMs))
+                        val distStr = if (w.distanceMeters > 0) {
+                            if (state.unitSystem == UnitSystem.IMPERIAL) {
+                                " · %.2f mi".format(w.distanceMeters / 1609.34)
+                            } else {
+                                " · %.2f km".format(w.distanceMeters / 1000.0)
+                            }
+                        } else ""
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { selectedWorkout = w }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(w.sportLabel, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                    if (w.gpsTrack.size >= 2) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.LocationOn,
+                                            contentDescription = "GPS route",
+                                            tint = stepsAccent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "$dateStr · ${formatDuration(w.durationSeconds)}$distStr",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                contentDescription = "View workout",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (idx < minOf(state.workouts.size, 4) - 1) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                        }
+                    }
+                }
+            }
         }
 
         // Google Health Connect Card
@@ -418,7 +557,7 @@ fun HealthScreen(
                         !state.healthConnectGranted ->
                             "Grant access to push Steps, Heart Rate timeline, SpO2, and Sleep directly into Google Health Connect."
                         else ->
-                            "Ready to push your latest Realme Watch 5 metrics to Health Connect."
+                            "Two-way sync: upserts watch metrics without duplicates and imports external weight & workouts."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -459,7 +598,7 @@ fun HealthScreen(
                                     color = MaterialTheme.colorScheme.onPrimary
                                 )
                             } else {
-                                Text("Push Metrics to Health Connect")
+                                Text("Sync Two-Way with Health Connect")
                             }
                         }
                     }
@@ -503,12 +642,15 @@ private fun MetricTileCard(
     title: String,
     value: String,
     subtitle: String,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface,
         modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

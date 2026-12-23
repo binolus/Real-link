@@ -136,10 +136,60 @@ class VeryFitCodecTest {
         assertEquals(0x29.toByte(), dnd[1])
         assertEquals(0xAA.toByte(), dnd[2])
 
-        val find = VeryFitCodec.findWatch(true)
-        assertEquals(VeryFitCodec.CMD_CONTROL, find[0])
-        assertEquals(0x04.toByte(), find[1])
-        assertEquals(0x01.toByte(), find[2])
+        val findStart = VeryFitCodec.findWatch(true)
+        assertEquals(VeryFitCodec.CMD_CONTROL, findStart[0])
+        assertEquals(0x04.toByte(), findStart[1])
+        assertEquals(0x00.toByte(), findStart[2]) // 0x00 = START (libVeryFitMulti.so 0x16c400)
+
+        val findStop = VeryFitCodec.findWatch(false)
+        assertEquals(VeryFitCodec.CMD_CONTROL, findStop[0])
+        assertEquals(0x04.toByte(), findStop[1])
+        assertEquals(0x01.toByte(), findStop[2]) // 0x01 = STOP (libVeryFitMulti.so 0x16c428)
+    }
+
+    @Test
+    fun v3NoticeMessageEncodesCmd000BAndValidCrc() {
+        val raw = VeryFitCodec.buildV3NoticeMessage(
+            evtType = 0x08, // WhatsApp
+            contact = "Alice",
+            body = "Hello Watch 5!",
+            seq = 12
+        )
+        val parsed = VeryFitCodec.parseV3Frame(raw)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.crcValid)
+        assertEquals(VeryFitCodec.V3_CMD_NOTICE_MSG, parsed.cmd)
+        assertEquals(12, parsed.seq)
+        // 7-byte header: [0x01, 0x00, has_contact=1, has_phone=0, has_data=1, evt_lo=0x08, evt_hi=0x00]
+        assertEquals(0x01.toByte(), parsed.payload[0])
+        assertEquals(0x00.toByte(), parsed.payload[1])
+        assertEquals(0x01.toByte(), parsed.payload[2])
+        assertEquals(0x00.toByte(), parsed.payload[3])
+        assertEquals(0x01.toByte(), parsed.payload[4])
+        assertEquals(0x08.toByte(), parsed.payload[5])
+        assertEquals(0x00.toByte(), parsed.payload[6])
+        // First packed string: [0x01] [len=5 LE] "Alice"
+        assertEquals(0x01.toByte(), parsed.payload[7])
+        assertEquals(5.toByte(), parsed.payload[8])
+    }
+
+    @Test
+    fun v3MtuChunkingSplitsAndReassemblesLosslessly() {
+        val raw = VeryFitCodec.buildV3NoticeMessage(
+            evtType = 0x01,
+            contact = "Real-link",
+            body = "This is a longer notification message to verify 0x33 continuation chunking.",
+            seq = 2
+        )
+        val chunks = VeryFitCodec.splitV3ForMtu(raw, maxChunkSize = 20)
+        assertTrue(chunks.size > 2)
+        val reassembled = java.io.ByteArrayOutputStream()
+        chunks.forEachIndexed { idx, c ->
+            assertTrue(c.size <= 20)
+            assertEquals(VeryFitCodec.V3_MAGIC, c[0])
+            if (idx == 0) reassembled.write(c) else reassembled.write(c, 1, c.size - 1)
+        }
+        assertArrayEquals(raw, reassembled.toByteArray())
     }
 
     @Test

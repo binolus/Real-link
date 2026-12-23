@@ -31,6 +31,48 @@ data class HeartRatePoint(
     val bpm: Int
 )
 
+data class GpsPoint(
+    val latitude: Double,
+    val longitude: Double
+)
+
+data class DailyHealthRecord(
+    val dateIso: String, // YYYY-MM-DD
+    val steps: Int? = null,
+    val caloriesKcal: Int? = null,
+    val distanceMeters: Int? = null,
+    val activeMinutes: Int? = null,
+    val heartRateBpm: Int? = null,
+    val restingHeartRateBpm: Int? = null,
+    val minHeartRateBpm: Int? = null,
+    val maxHeartRateBpm: Int? = null,
+    val spo2Percent: Int? = null,
+    val sleepMinutes: Int? = null,
+    val deepSleepMinutes: Int? = null,
+    val lightSleepMinutes: Int? = null,
+    val remSleepMinutes: Int? = null,
+    val updatedAtMs: Long = 0L
+)
+
+data class WorkoutRecord(
+    val id: String,
+    val startEpochMs: Long,
+    val durationSeconds: Int,
+    val sportType: Int,
+    val sportLabel: String,
+    val distanceMeters: Int = 0,
+    val caloriesKcal: Int = 0,
+    val avgHeartRateBpm: Int? = null,
+    val maxHeartRateBpm: Int? = null,
+    val gpsTrack: List<GpsPoint> = emptyList(),
+    val source: String = "Realme Watch 5"
+) {
+    val paceMinPerKm: Double?
+        get() = if (distanceMeters >= 100 && durationSeconds > 0) {
+            (durationSeconds / 60.0) / (distanceMeters / 1000.0)
+        } else null
+}
+
 data class LiveHealthSnapshot(
     val steps: Int? = null,
     val caloriesKcal: Int? = null,

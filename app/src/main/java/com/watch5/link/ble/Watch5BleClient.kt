@@ -41,6 +41,9 @@ class Watch5BleClient(
     private val pendingNotifyQueue = ConcurrentLinkedQueue<BluetoothGattCharacteristic>()
     private val writeQueue = ConcurrentLinkedQueue<Pair<UUID, ByteArray>>()
     private var isWriting = false
+    @Volatile
+    var negotiatedMtu: Int = 23
+        private set
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -194,6 +197,10 @@ class Watch5BleClient(
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+                negotiatedMtu = mtu
+                Log.d("Watch5BLE", "Negotiated MTU: $mtu")
+            }
             gatt.discoverServices()
         }
 

@@ -1,5 +1,6 @@
 package com.watch5.link.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -75,6 +76,15 @@ fun Watch5App(
     var showDebugInspector by remember { mutableStateOf(false) }
     var showUpdateWindow by remember { mutableStateOf(false) }
     val tabTitles = listOf("Real-link", "Device", "Profile", "Settings")
+
+    // Smart Back navigation: sub-screens -> Settings, other tabs -> Health dashboard -> exit
+    BackHandler(enabled = showUpdateWindow || showDebugInspector || selectedTab != 0) {
+        when {
+            showUpdateWindow -> showUpdateWindow = false
+            showDebugInspector -> showDebugInspector = false
+            selectedTab != 0 -> selectedTab = 0
+        }
+    }
 
     // Dedicated full-window Morphe-style Update & Changelog screen
     if (showUpdateWindow) {
