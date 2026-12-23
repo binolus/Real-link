@@ -2,9 +2,12 @@ package com.watch5.link
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -76,10 +79,12 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleAppFilter = { repository.toggleAppFilter(it) },
                     onSendTestAlert = { repository.sendTestNotification() },
-                    onUpdateGithubRepo = { repository.updateGithubRepo(it) },
                     onCheckForUpdates = { lifecycleScope.launch { repository.checkForUpdates(appVersion) } },
                     onDownloadUpdate = { lifecycleScope.launch { repository.downloadAndInstallLatestUpdate() } },
                     onUnlockDeveloperDebug = { repository.unlockDeveloperDebug() },
+                    onOpenUrl = { url ->
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    },
                     onSendDeviceInfo = { repository.sendGetDeviceInfo() },
                     onSendCustomHex = { hex, health -> repository.sendCustomHex(hex, health) },
                     onClearLog = { repository.clearPacketLog() }
@@ -91,9 +96,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         repository.loadSystemDevices()
+        if (hasBleConnectPermission()) {
+            repository.autoReconnectIfPossible()
+        }
         lifecycleScope.launch {
             val granted = repository.healthConnect.hasAllPermissions()
             repository.refreshSystemStatuses(healthConnectGranted = granted)
+        }
+    }
+
+    private fun hasBleConnectPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
         }
     }
 

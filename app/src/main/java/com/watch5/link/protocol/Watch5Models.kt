@@ -78,10 +78,20 @@ data class AppNotificationFilter(
     val enabled: Boolean
 )
 
+data class ReleaseEntry(
+    val versionTag: String,
+    val title: String,
+    val publishedAt: String,
+    val releaseNotes: String,
+    val apkDownloadUrl: String?,
+    val apkSizeBytes: Long
+)
+
 data class UpdateInfo(
     val versionTag: String,
     val releaseNotes: String,
     val apkDownloadUrl: String?,
+    val apkSizeBytes: Long = 0L,
     val isNewer: Boolean
 )
 

@@ -4,7 +4,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Watch
@@ -55,10 +57,10 @@ fun Watch5App(
     onOpenNotificationSettings: () -> Unit,
     onToggleAppFilter: (String) -> Unit,
     onSendTestAlert: () -> Unit,
-    onUpdateGithubRepo: (String) -> Unit,
     onCheckForUpdates: () -> Unit,
     onDownloadUpdate: () -> Unit,
     onUnlockDeveloperDebug: () -> Unit,
+    onOpenUrl: (String) -> Unit,
     onSendDeviceInfo: () -> Unit,
     onSendCustomHex: (String, Boolean) -> Boolean,
     onClearLog: () -> Unit
@@ -87,10 +89,21 @@ fun Watch5App(
                         }
                     }
                 },
+                actions = {
+                    if (!showDebugInspector && selectedTab == 0) {
+                        IconButton(onClick = onToggleTheme) {
+                            Icon(
+                                imageVector = if (state.darkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                                contentDescription = if (state.darkTheme) "Switch to light mode" else "Switch to dark mode"
+                            )
+                        }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
                     titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground
+                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                    actionIconContentColor = MaterialTheme.colorScheme.onBackground
                 )
             )
         },
@@ -169,11 +182,11 @@ fun Watch5App(
                         appVersion = appVersion,
                         onToggleTheme = onToggleTheme,
                         onSelectUnits = onSelectUnits,
-                        onUpdateGithubRepo = onUpdateGithubRepo,
                         onCheckForUpdates = onCheckForUpdates,
                         onDownloadUpdate = onDownloadUpdate,
                         onUnlockDeveloperDebug = onUnlockDeveloperDebug,
-                        onOpenDebugInspector = { showDebugInspector = true }
+                        onOpenDebugInspector = { showDebugInspector = true },
+                        onOpenUrl = onOpenUrl
                     )
                 }
             }

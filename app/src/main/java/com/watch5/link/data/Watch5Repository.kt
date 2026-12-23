@@ -11,6 +11,7 @@ import com.watch5.link.protocol.AppNotificationFilter
 import com.watch5.link.protocol.ConnectionState
 import com.watch5.link.protocol.LiveHealthSnapshot
 import com.watch5.link.protocol.PacketLogEntry
+import com.watch5.link.protocol.ReleaseEntry
 import com.watch5.link.protocol.ScannedWatch
 import com.watch5.link.protocol.UnitSystem
 import com.watch5.link.protocol.UpdateInfo
@@ -54,8 +55,13 @@ data class Watch5UiState(
     val githubRepo: String = "binolus/Real-link",
     val isCheckingUpdate: Boolean = false,
     val isDownloadingUpdate: Boolean = false,
+    val downloadProgressBytes: Long = 0L,
+    val downloadTotalBytes: Long = 0L,
+    val updateInstallTriggered: Boolean = false,
     val updateInfo: UpdateInfo? = null,
-    val updateMessage: String? = null
+    val releaseHistory: List<ReleaseEntry> = emptyList(),
+    val updateMessage: String? = null,
+    val updateError: String? = null
 )
 
 private fun defaultFilters(): List<AppNotificationFilter> = listOf(
@@ -79,6 +85,7 @@ class Watch5Repository private constructor(private val context: Context) {
     private var v3Seq = 1
     private val v3Buffer = ByteArrayOutputStream()
     private var v3ExpectedLen: Int? = null
+    private var userManuallyDisconnected = false
 
     private val bleClient = Watch5BleClient(
         context = context,
@@ -214,39 +221,72 @@ class Watch5Repository private constructor(private val context: Context) {
     }
 
     suspend fun checkForUpdates(currentVersion: String) {
-        _state.update { it.copy(isCheckingUpdate = true, updateMessage = null) }
-        val result = updateChecker.checkLatestRelease(_state.value.githubRepo, currentVersion)
+        _state.update { it.copy(isCheckingUpdate = true, updateError = null, updateMessage = null, updateInstallTriggered = false) }
+        val result = updateChecker.fetchReleases(_state.value.githubRepo, currentVersion)
         _state.update { current ->
             result.fold(
-                onSuccess = { info ->
-                    val msg = if (info.isNewer) {
-                        "Update ${info.versionTag} is available"
-                    } else {
-                        "You are on the latest version ($currentVersion)"
+                onSuccess = { (info, history) ->
+                    val msg = when {
+                        info == null -> "No releases published yet"
+                        info.isNewer -> "Update ${info.versionTag} available"
+                        else -> "Up to date (v$currentVersion)"
                     }
-                    current.copy(isCheckingUpdate = false, updateInfo = info, updateMessage = msg)
+                    current.copy(
+                        isCheckingUpdate = false,
+                        updateInfo = info,
+                        releaseHistory = history,
+                        updateMessage = msg,
+                        updateError = null
+                    )
                 },
                 onFailure = { err ->
-                    current.copy(isCheckingUpdate = false, updateMessage = err.message ?: "Update check failed")
+                    current.copy(
+                        isCheckingUpdate = false,
+                        updateError = err.message ?: "Could not check for updates",
+                        updateMessage = null
+                    )
                 }
             )
         }
     }
 
     suspend fun downloadAndInstallLatestUpdate() {
-        val url = _state.value.updateInfo?.apkDownloadUrl ?: run {
-            _state.update { it.copy(updateMessage = "No APK asset found in the latest GitHub release") }
+        val info = _state.value.updateInfo
+        val url = info?.apkDownloadUrl ?: run {
+            _state.update { it.copy(updateError = "No APK asset found in the latest release") }
             return
         }
-        _state.update { it.copy(isDownloadingUpdate = true, updateMessage = "Downloading signed APK...") }
-        val res = updateChecker.downloadAndTriggerInstall(url)
+        _state.update {
+            it.copy(
+                isDownloadingUpdate = true,
+                downloadProgressBytes = 0L,
+                downloadTotalBytes = info.apkSizeBytes,
+                updateError = null,
+                updateInstallTriggered = false
+            )
+        }
+        val res = updateChecker.downloadAndTriggerInstall(
+            apkUrl = url,
+            expectedBytes = info.apkSizeBytes,
+            onProgress = { downloaded, total ->
+                _state.update { it.copy(downloadProgressBytes = downloaded, downloadTotalBytes = total) }
+            }
+        )
         _state.update { current ->
-            current.copy(
-                isDownloadingUpdate = false,
-                updateMessage = res.fold(
-                    onSuccess = { "Installer opened. Confirm update on screen." },
-                    onFailure = { it.message ?: "Download failed" }
-                )
+            res.fold(
+                onSuccess = {
+                    current.copy(
+                        isDownloadingUpdate = false,
+                        updateInstallTriggered = true,
+                        updateMessage = "Installer opened. Confirm update on screen."
+                    )
+                },
+                onFailure = { err ->
+                    current.copy(
+                        isDownloadingUpdate = false,
+                        updateError = err.message ?: "Download failed"
+                    )
+                }
             )
         }
     }
@@ -270,6 +310,7 @@ class Watch5Repository private constructor(private val context: Context) {
     fun stopScan() = bleClient.stopScan()
 
     fun connectAndRemember(watch: ScannedWatch) {
+        userManuallyDisconnected = false
         val cleanName = watch.name.replace(" (OS GATT)", "").replace(" (Paired)", "")
         prefs.edit()
             .putString("paired_address", watch.address)
@@ -282,11 +323,24 @@ class Watch5Repository private constructor(private val context: Context) {
     }
 
     fun reconnectPaired() {
+        userManuallyDisconnected = false
         val address = _state.value.pairedAddress ?: return
         bleClient.connect(address)
     }
 
-    fun disconnect() = bleClient.disconnect()
+    fun autoReconnectIfPossible() {
+        if (userManuallyDisconnected) return
+        val s = _state.value
+        val address = s.pairedAddress ?: return
+        if (s.connectionState != ConnectionState.DISCONNECTED && s.connectionState != ConnectionState.ERROR) return
+        if (!bleClient.isBluetoothEnabled()) return
+        bleClient.connect(address)
+    }
+
+    fun disconnect() {
+        userManuallyDisconnected = true
+        bleClient.disconnect()
+    }
 
     private fun writeNormal(plainFrame: ByteArray, note: String) {
         val encoded = VeryFitCodec.applyXorMask(plainFrame)
