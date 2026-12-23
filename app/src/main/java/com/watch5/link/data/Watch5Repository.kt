@@ -162,7 +162,8 @@ class Watch5Repository private constructor(private val context: Context) {
             birthMonth = prefs.getInt("profile_birth_month", 1),
             birthDay = prefs.getInt("profile_birth_day", 1),
             stepGoal = prefs.getInt("step_goal", 8000),
-            calorieGoalKcal = prefs.getInt("calorie_goal", 400)
+            calorieGoalKcal = prefs.getInt("calorie_goal", 400),
+            avatarPath = prefs.getString("profile_avatar_path", null)?.takeIf { java.io.File(it).exists() }
         )
         val savedSteps = prefs.getInt("last_steps", -1).takeIf { it >= 0 }
         val savedHr = prefs.getInt("last_hr", -1).takeIf { it >= 30 }
@@ -430,7 +431,7 @@ class Watch5Repository private constructor(private val context: Context) {
         _state.update { it.copy(statusBanner = "Find Watch vibration sent") }
     }
 
-    fun updateProfile(profile: UserProfile) {
+    fun saveProfileLocal(profile: UserProfile) {
         val clean = profile.copy(
             displayName = profile.displayName.trim().ifBlank { "User" },
             heightCm = profile.heightCm.coerceIn(100, 230),
@@ -450,10 +451,41 @@ class Watch5Repository private constructor(private val context: Context) {
             .putInt("step_goal", clean.stepGoal)
             .putInt("calorie_goal", clean.calorieGoalKcal)
             .apply()
-        _state.update { it.copy(profile = clean, statusBanner = "Profile saved") }
+        _state.update { it.copy(profile = clean) }
+    }
+
+    fun updateProfile(profile: UserProfile) {
+        saveProfileLocal(profile)
+        val saved = _state.value.profile
         if (_state.value.connectionState == ConnectionState.CONNECTED) {
-            writeNormal(VeryFitCodec.setUserProfile(clean), "V2 User Profile")
-            writeNormal(VeryFitCodec.setStepGoal(clean.stepGoal), "V2 Step Goal")
+            writeNormal(VeryFitCodec.setUserProfile(saved), "V2 User Profile")
+            writeNormal(VeryFitCodec.setStepGoal(saved.stepGoal), "V2 Step Goal")
+            _state.update { it.copy(statusBanner = "Profile saved & synced to watch") }
+        } else {
+            _state.update { it.copy(statusBanner = "Profile saved") }
+        }
+    }
+
+    fun saveAvatarFromUri(uri: android.net.Uri) {
+        runCatching {
+            val outFile = java.io.File(context.filesDir, "profile_avatar.jpg")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val rawBmp = android.graphics.BitmapFactory.decodeStream(input) ?: return
+                val size = minOf(rawBmp.width, rawBmp.height)
+                val x = (rawBmp.width - size) / 2
+                val y = (rawBmp.height - size) / 2
+                val cropped = android.graphics.Bitmap.createBitmap(rawBmp, x, y, size, size)
+                val scaled = android.graphics.Bitmap.createScaledBitmap(cropped, 256, 256, true)
+                outFile.outputStream().use { out ->
+                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
+                }
+                if (cropped != rawBmp) cropped.recycle()
+                if (scaled != cropped) scaled.recycle()
+                rawBmp.recycle()
+            }
+            val path = outFile.absolutePath
+            prefs.edit().putString("profile_avatar_path", path).apply()
+            _state.update { it.copy(profile = it.profile.copy(avatarPath = path), statusBanner = "Profile photo updated") }
         }
     }
 
@@ -542,11 +574,11 @@ class Watch5Repository private constructor(private val context: Context) {
         val appType: Byte = when (packageName) {
             "com.whatsapp" -> 0x08
             "com.google.android.dialer" -> 0x01
-            "com.google.android.apps.messaging" -> 0x02
-            "org.telegram.messenger" -> 0x0B
+            "com.google.android.apps.messaging" -> 0x01
+            "org.telegram.messenger" -> 0x16
             "com.instagram.android" -> 0x0A
-            "com.google.android.gm" -> 0x03
-            else -> 0x00
+            "com.google.android.gm" -> 0x02
+            else -> 0x01
         }
         sendNotificationToWatch(appType, title, body)
     }
@@ -556,7 +588,7 @@ class Watch5Repository private constructor(private val context: Context) {
             _state.update { it.copy(errorMessage = "Connect to Realme Watch 5 to send a test alert") }
             return
         }
-        sendNotificationToWatch(0x02, "Real-link", "Notification bridge is active.")
+        sendNotificationToWatch(0x01, "Real-link", "Notification test OK!")
         _state.update { it.copy(statusBanner = "Test notification sent to watch") }
     }
 

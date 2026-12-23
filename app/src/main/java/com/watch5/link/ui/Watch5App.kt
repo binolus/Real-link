@@ -54,7 +54,9 @@ fun Watch5App(
     onFindWatch: () -> Unit,
     onSyncWeather: () -> Unit,
     onUpdateSchedules: (SmartSchedules) -> Unit,
+    onAutoSaveProfile: (UserProfile) -> Unit,
     onSaveProfile: (UserProfile) -> Unit,
+    onPickAvatar: (android.net.Uri) -> Unit,
     onAddAlarm: (Int, Int) -> Unit,
     onToggleAlarm: (Int) -> Unit,
     onRemoveAlarm: (Int) -> Unit,
@@ -194,7 +196,9 @@ fun Watch5App(
                     )
                     2 -> ProfileScreen(
                         state = state,
-                        onSaveProfile = onSaveProfile
+                        onAutoSaveProfile = onAutoSaveProfile,
+                        onSaveProfile = onSaveProfile,
+                        onPickAvatar = onPickAvatar
                     )
                     3 -> SettingsScreen(
                         state = state,

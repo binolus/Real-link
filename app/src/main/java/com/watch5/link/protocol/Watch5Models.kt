@@ -61,7 +61,8 @@ data class UserProfile(
     val birthMonth: Int = 1,
     val birthDay: Int = 1,
     val stepGoal: Int = 8000,
-    val calorieGoalKcal: Int = 400
+    val calorieGoalKcal: Int = 400,
+    val avatarPath: String? = null
 )
 
 data class SmartSchedules(

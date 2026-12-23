@@ -171,7 +171,11 @@ object VeryFitCodec {
     }
 
     fun findWatch(start: Boolean = true): ByteArray =
-        buildV2Frame(CMD_CONTROL, 0x02, byteArrayOf(if (start) 0x01 else 0x00))
+        if (start) {
+            buildV2Frame(CMD_CONTROL, 0x04, byteArrayOf(0x01))
+        } else {
+            buildV2Frame(CMD_CONTROL, 0x05, byteArrayOf(0x00))
+        }
 
     fun setWeather(tempC: Int, maxC: Int, minC: Int, weatherType: Byte): ByteArray {
         val payload = byteArrayOf(
@@ -229,15 +233,18 @@ object VeryFitCodec {
         val bodyBytes = body.take(80).toByteArray(Charsets.UTF_8)
         val combined = titleBytes + bodyBytes
         val maxChunk = 16
-        val totalPackets = maxOf(1, (combined.size + maxChunk - 1) / maxChunk)
+        val dataPacketCount = maxOf(1, (combined.size + maxChunk - 1) / maxChunk)
+        val totalPackets = 1 + dataPacketCount // includes header packet #1
         val frames = mutableListOf<ByteArray>()
 
-        // Header packet: cmd=0x05, key=0x03, totalPackets, pktIndex=1, appType, titleLen, bodyLen
+        // IDO/VeryFit V2 05 03 header:
+        // [0]=0x05 [1]=0x03 [2]=totalPackets [3]=0x01 [4]=appType [5]=contactLen [6]=phoneLen(0) [7]=dataLen
         val headerPayload = byteArrayOf(
             totalPackets.toByte(),
             0x01,
             appType,
             titleBytes.size.toByte(),
+            0x00,
             bodyBytes.size.toByte()
         )
         frames.add(buildV2Frame(CMD_NOTICE, 0x03, headerPayload))
@@ -248,7 +255,7 @@ object VeryFitCodec {
             val end = minOf(offset + maxChunk, combined.size)
             val chunk = combined.copyOfRange(offset, end)
             val pkt = ByteArray(2 + chunk.size)
-            pkt[0] = (totalPackets + 1).toByte()
+            pkt[0] = totalPackets.toByte()
             pkt[1] = seq.toByte()
             System.arraycopy(chunk, 0, pkt, 2, chunk.size)
             frames.add(buildV2Frame(CMD_NOTICE, 0x03, pkt))

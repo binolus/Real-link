@@ -135,5 +135,28 @@ class VeryFitCodecTest {
         val dnd = VeryFitCodec.setDoNotDisturb(true, 22, 7)
         assertEquals(0x29.toByte(), dnd[1])
         assertEquals(0xAA.toByte(), dnd[2])
+
+        val find = VeryFitCodec.findWatch(true)
+        assertEquals(VeryFitCodec.CMD_CONTROL, find[0])
+        assertEquals(0x04.toByte(), find[1])
+        assertEquals(0x01.toByte(), find[2])
+    }
+
+    @Test
+    fun notificationFramesHaveConsistentTotalPacketsAndPhoneLenZero() {
+        val frames = VeryFitCodec.buildNotificationFrames(0x08, "Alice", "Hello Watch 5!")
+        val total = frames.size.toByte()
+        assertEquals(0x05.toByte(), frames[0][0])
+        assertEquals(0x03.toByte(), frames[0][1])
+        assertEquals(total, frames[0][2])
+        assertEquals(0x01.toByte(), frames[0][3])
+        assertEquals(0x08.toByte(), frames[0][4]) // appType WhatsApp
+        assertEquals(5.toByte(), frames[0][5]) // "Alice".length
+        assertEquals(0x00.toByte(), frames[0][6]) // phoneNumberLen = 0
+        assertEquals(14.toByte(), frames[0][7]) // "Hello Watch 5!".length
+        for (i in 1 until frames.size) {
+            assertEquals(total, frames[i][2])
+            assertEquals((i + 1).toByte(), frames[i][3])
+        }
     }
 }
