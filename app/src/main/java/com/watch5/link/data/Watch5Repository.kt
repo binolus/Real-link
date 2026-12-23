@@ -1,0 +1,571 @@
+package com.watch5.link.data
+
+import android.content.ComponentName
+import android.content.Context
+import android.provider.Settings
+import com.watch5.link.ble.Watch5BleClient
+import com.watch5.link.health.HealthConnectManager
+import com.watch5.link.health.HealthConnectStatus
+import com.watch5.link.notifications.WatchNotificationService
+import com.watch5.link.protocol.AppNotificationFilter
+import com.watch5.link.protocol.ConnectionState
+import com.watch5.link.protocol.LiveHealthSnapshot
+import com.watch5.link.protocol.PacketLogEntry
+import com.watch5.link.protocol.ScannedWatch
+import com.watch5.link.protocol.UnitSystem
+import com.watch5.link.protocol.UpdateInfo
+import com.watch5.link.protocol.UserProfile
+import com.watch5.link.protocol.VeryFitCodec
+import com.watch5.link.protocol.Watch5Uuids
+import com.watch5.link.protocol.WatchAlarm
+import com.watch5.link.protocol.WatchDeviceInfo
+import com.watch5.link.update.GitHubUpdateChecker
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.io.ByteArrayOutputStream
+import java.time.Instant
+import java.util.UUID
+
+data class Watch5UiState(
+    val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
+    val errorMessage: String? = null,
+    val statusBanner: String? = null,
+    val pairedAddress: String? = null,
+    val pairedName: String? = null,
+    val scannedWatches: List<ScannedWatch> = emptyList(),
+    val deviceInfo: WatchDeviceInfo? = null,
+    val batteryPercent: Int? = null,
+    val health: LiveHealthSnapshot = LiveHealthSnapshot(),
+    val isSyncingWatch: Boolean = false,
+    val isSyncingHealthConnect: Boolean = false,
+    val healthConnectStatus: HealthConnectStatus = HealthConnectStatus.UNAVAILABLE,
+    val healthConnectGranted: Boolean = false,
+    val lastHealthSyncMessage: String? = null,
+    val profile: UserProfile = UserProfile(),
+    val unitSystem: UnitSystem = UnitSystem.METRIC,
+    val alarms: List<WatchAlarm> = emptyList(),
+    val notificationAccessEnabled: Boolean = false,
+    val appFilters: List<AppNotificationFilter> = defaultFilters(),
+    val packetLog: List<PacketLogEntry> = emptyList(),
+    val darkTheme: Boolean = true,
+    val developerDebugUnlocked: Boolean = false,
+    val githubRepo: String = "binolus/Real-link",
+    val isCheckingUpdate: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateInfo: UpdateInfo? = null,
+    val updateMessage: String? = null
+)
+
+private fun defaultFilters(): List<AppNotificationFilter> = listOf(
+    AppNotificationFilter("com.whatsapp", "WhatsApp", true),
+    AppNotificationFilter("com.google.android.dialer", "Phone Calls", true),
+    AppNotificationFilter("com.google.android.apps.messaging", "Messages", true),
+    AppNotificationFilter("org.telegram.messenger", "Telegram", true),
+    AppNotificationFilter("com.instagram.android", "Instagram", false),
+    AppNotificationFilter("com.google.android.gm", "Gmail", false)
+)
+
+class Watch5Repository private constructor(private val context: Context) {
+
+    private val prefs = context.getSharedPreferences("watch5_link_prefs", Context.MODE_PRIVATE)
+    val healthConnect = HealthConnectManager(context)
+    private val updateChecker = GitHubUpdateChecker(context)
+
+    private val _state = MutableStateFlow(loadInitialState())
+    val state: StateFlow<Watch5UiState> = _state.asStateFlow()
+
+    private var v3Seq = 1
+    private val v3Buffer = ByteArrayOutputStream()
+    private var v3ExpectedLen: Int? = null
+
+    private val bleClient = Watch5BleClient(
+        context = context,
+        onStateChanged = { connState, err ->
+            _state.update {
+                it.copy(
+                    connectionState = connState,
+                    errorMessage = err,
+                    isSyncingWatch = if (connState != ConnectionState.CONNECTED) false else it.isSyncingWatch
+                )
+            }
+            if (connState == ConnectionState.CONNECTED) {
+                sendGetDeviceInfo()
+                syncTime()
+                syncWatchNow()
+            }
+        },
+        onDeviceFound = { watch ->
+            _state.update { current ->
+                val updated = current.scannedWatches.filterNot { it.address == watch.address } + watch
+                current.copy(scannedWatches = updated.sortedByDescending { it.rssi })
+            }
+        },
+        onPacketReceived = { uuid, bytes ->
+            handleIncomingPacket(uuid, bytes)
+        },
+        onPacketLogged = { entry ->
+            _state.update { current ->
+                current.copy(packetLog = (listOf(entry) + current.packetLog).take(150))
+            }
+        },
+        onBatteryRead = { level ->
+            _state.update { it.copy(batteryPercent = level) }
+        }
+    )
+
+    private fun loadInitialState(): Watch5UiState {
+        val pairedAddress = prefs.getString("paired_address", null)
+        val pairedName = prefs.getString("paired_name", null)
+            ?.replace(" (OS GATT)", "")
+            ?.replace(" (Paired)", "")
+        val darkTheme = prefs.getBoolean("dark_theme", true)
+        val debugUnlocked = prefs.getBoolean("debug_unlocked", false)
+        val githubRepo = prefs.getString("github_repo", "binolus/Real-link") ?: "binolus/Real-link"
+        val unitSystem = if (prefs.getString("unit_system", "METRIC") == "IMPERIAL") {
+            UnitSystem.IMPERIAL
+        } else {
+            UnitSystem.METRIC
+        }
+        val profile = UserProfile(
+            displayName = prefs.getString("profile_name", "User") ?: "User",
+            genderMale = prefs.getBoolean("profile_male", true),
+            heightCm = prefs.getInt("profile_height", 170),
+            weightKg = prefs.getInt("profile_weight", 65),
+            birthYear = prefs.getInt("profile_birth_year", 1998),
+            birthMonth = prefs.getInt("profile_birth_month", 1),
+            birthDay = prefs.getInt("profile_birth_day", 1),
+            stepGoal = prefs.getInt("step_goal", 8000),
+            calorieGoalKcal = prefs.getInt("calorie_goal", 400)
+        )
+        val savedSteps = prefs.getInt("last_steps", -1).takeIf { it >= 0 }
+        val savedHr = prefs.getInt("last_hr", -1).takeIf { it >= 30 }
+        val savedDist = prefs.getInt("last_dist", -1).takeIf { it >= 0 }
+        val savedActive = prefs.getInt("last_active_min", -1).takeIf { it >= 0 }
+        val savedCal = prefs.getInt("last_cal", -1).takeIf { it >= 0 }
+        val savedTs = prefs.getLong("last_updated_ms", 0L).takeIf { it > 0L }?.let(Instant::ofEpochMilli)
+        val filters = defaultFilters().map { f ->
+            f.copy(enabled = prefs.getBoolean("filter_${f.packageName}", f.enabled))
+        }
+        return Watch5UiState(
+            pairedAddress = pairedAddress,
+            pairedName = pairedName,
+            profile = profile,
+            unitSystem = unitSystem,
+            darkTheme = darkTheme,
+            developerDebugUnlocked = debugUnlocked,
+            githubRepo = githubRepo,
+            appFilters = filters,
+            health = LiveHealthSnapshot(
+                steps = savedSteps,
+                heartRateBpm = savedHr,
+                distanceMeters = savedDist,
+                activeMinutes = savedActive,
+                caloriesKcal = savedCal,
+                updatedAt = savedTs
+            ),
+            healthConnectStatus = healthConnect.checkStatus(),
+            notificationAccessEnabled = isNotificationListenerEnabled()
+        )
+    }
+
+    private fun persistHealth(h: LiveHealthSnapshot) {
+        prefs.edit().apply {
+            h.steps?.let { putInt("last_steps", it) }
+            h.heartRateBpm?.let { putInt("last_hr", it) }
+            h.distanceMeters?.let { putInt("last_dist", it) }
+            h.activeMinutes?.let { putInt("last_active_min", it) }
+            h.caloriesKcal?.let { putInt("last_cal", it) }
+            h.updatedAt?.let { putLong("last_updated_ms", it.toEpochMilli()) }
+        }.apply()
+    }
+
+    fun refreshSystemStatuses(healthConnectGranted: Boolean) {
+        _state.update {
+            it.copy(
+                healthConnectStatus = healthConnect.checkStatus(),
+                healthConnectGranted = healthConnectGranted,
+                notificationAccessEnabled = isNotificationListenerEnabled()
+            )
+        }
+    }
+
+    fun toggleDarkTheme() {
+        val next = !_state.value.darkTheme
+        prefs.edit().putBoolean("dark_theme", next).apply()
+        _state.update { it.copy(darkTheme = next) }
+    }
+
+    fun setUnitSystem(unit: UnitSystem) {
+        prefs.edit().putString("unit_system", unit.name).apply()
+        _state.update { it.copy(unitSystem = unit) }
+    }
+
+    fun unlockDeveloperDebug() {
+        prefs.edit().putBoolean("debug_unlocked", true).apply()
+        _state.update { it.copy(developerDebugUnlocked = true, statusBanner = "Developer BLE Inspector unlocked") }
+    }
+
+    fun updateGithubRepo(slug: String) {
+        val clean = slug.trim()
+        prefs.edit().putString("github_repo", clean).apply()
+        _state.update { it.copy(githubRepo = clean, updateMessage = null) }
+    }
+
+    suspend fun checkForUpdates(currentVersion: String) {
+        _state.update { it.copy(isCheckingUpdate = true, updateMessage = null) }
+        val result = updateChecker.checkLatestRelease(_state.value.githubRepo, currentVersion)
+        _state.update { current ->
+            result.fold(
+                onSuccess = { info ->
+                    val msg = if (info.isNewer) {
+                        "Update ${info.versionTag} is available"
+                    } else {
+                        "You are on the latest version ($currentVersion)"
+                    }
+                    current.copy(isCheckingUpdate = false, updateInfo = info, updateMessage = msg)
+                },
+                onFailure = { err ->
+                    current.copy(isCheckingUpdate = false, updateMessage = err.message ?: "Update check failed")
+                }
+            )
+        }
+    }
+
+    suspend fun downloadAndInstallLatestUpdate() {
+        val url = _state.value.updateInfo?.apkDownloadUrl ?: run {
+            _state.update { it.copy(updateMessage = "No APK asset found in the latest GitHub release") }
+            return
+        }
+        _state.update { it.copy(isDownloadingUpdate = true, updateMessage = "Downloading signed APK...") }
+        val res = updateChecker.downloadAndTriggerInstall(url)
+        _state.update { current ->
+            current.copy(
+                isDownloadingUpdate = false,
+                updateMessage = res.fold(
+                    onSuccess = { "Installer opened. Confirm update on screen." },
+                    onFailure = { it.message ?: "Download failed" }
+                )
+            )
+        }
+    }
+
+    fun startScan() {
+        val systemDevices = bleClient.getKnownSystemDevices()
+        _state.update { it.copy(scannedWatches = systemDevices, errorMessage = null) }
+        bleClient.startScan()
+    }
+
+    fun loadSystemDevices() {
+        val systemDevices = bleClient.getKnownSystemDevices()
+        if (systemDevices.isNotEmpty()) {
+            _state.update { current ->
+                val merged = (systemDevices + current.scannedWatches).distinctBy { it.address }
+                current.copy(scannedWatches = merged)
+            }
+        }
+    }
+
+    fun stopScan() = bleClient.stopScan()
+
+    fun connectAndRemember(watch: ScannedWatch) {
+        val cleanName = watch.name.replace(" (OS GATT)", "").replace(" (Paired)", "")
+        prefs.edit()
+            .putString("paired_address", watch.address)
+            .putString("paired_name", cleanName)
+            .apply()
+        _state.update {
+            it.copy(pairedAddress = watch.address, pairedName = cleanName, errorMessage = null)
+        }
+        bleClient.connect(watch.address)
+    }
+
+    fun reconnectPaired() {
+        val address = _state.value.pairedAddress ?: return
+        bleClient.connect(address)
+    }
+
+    fun disconnect() = bleClient.disconnect()
+
+    private fun writeNormal(plainFrame: ByteArray, note: String) {
+        val encoded = VeryFitCodec.applyXorMask(plainFrame)
+        bleClient.enqueueWrite(Watch5Uuids.CHAR_NORMAL_WRITE, encoded, "$note (XOR57)")
+    }
+
+    private fun writeHealth(plainFrame: ByteArray, note: String) {
+        val encoded = VeryFitCodec.applyXorMask(plainFrame)
+        bleClient.enqueueWrite(Watch5Uuids.CHAR_NORMAL_WRITE, encoded, "$note (V3 XOR57)")
+    }
+
+    fun sendBind() = writeNormal(VeryFitCodec.requestBind(), "V2 Bind")
+
+    fun sendGetDeviceInfo() = writeNormal(VeryFitCodec.getDeviceInfo(), "V2 Device Info")
+
+    fun syncTime() {
+        writeNormal(VeryFitCodec.setTime(), "V2 Set Time")
+        _state.update { it.copy(statusBanner = "Watch time synced") }
+    }
+
+    fun findWatch() {
+        writeNormal(VeryFitCodec.findWatch(true), "V2 Find Watch")
+        _state.update { it.copy(statusBanner = "Find Watch vibration sent") }
+    }
+
+    fun updateProfile(profile: UserProfile) {
+        val clean = profile.copy(
+            displayName = profile.displayName.trim().ifBlank { "User" },
+            heightCm = profile.heightCm.coerceIn(100, 230),
+            weightKg = profile.weightKg.coerceIn(20, 250),
+            birthYear = profile.birthYear.coerceIn(1920, 2025),
+            stepGoal = profile.stepGoal.coerceIn(1000, 100000),
+            calorieGoalKcal = profile.calorieGoalKcal.coerceIn(100, 5000)
+        )
+        prefs.edit()
+            .putString("profile_name", clean.displayName)
+            .putBoolean("profile_male", clean.genderMale)
+            .putInt("profile_height", clean.heightCm)
+            .putInt("profile_weight", clean.weightKg)
+            .putInt("profile_birth_year", clean.birthYear)
+            .putInt("profile_birth_month", clean.birthMonth)
+            .putInt("profile_birth_day", clean.birthDay)
+            .putInt("step_goal", clean.stepGoal)
+            .putInt("calorie_goal", clean.calorieGoalKcal)
+            .apply()
+        _state.update { it.copy(profile = clean, statusBanner = "Profile saved") }
+        if (_state.value.connectionState == ConnectionState.CONNECTED) {
+            writeNormal(VeryFitCodec.setUserProfile(clean), "V2 User Profile")
+            writeNormal(VeryFitCodec.setStepGoal(clean.stepGoal), "V2 Step Goal")
+        }
+    }
+
+    fun addAlarm(hour: Int, minute: Int) {
+        val nextId = (_state.value.alarms.maxOfOrNull { it.id } ?: 0) + 1
+        val alarm = WatchAlarm(id = nextId, hour = hour, minute = minute, enabled = true)
+        _state.update { it.copy(alarms = it.alarms + alarm) }
+        if (_state.value.connectionState == ConnectionState.CONNECTED) {
+            writeNormal(VeryFitCodec.setAlarm(alarm), "V2 Add Alarm")
+        }
+    }
+
+    fun toggleAlarm(id: Int) {
+        var target: WatchAlarm? = null
+        _state.update { current ->
+            val updated = current.alarms.map { a ->
+                if (a.id == id) {
+                    val toggled = a.copy(enabled = !a.enabled)
+                    target = toggled
+                    toggled
+                } else a
+            }
+            current.copy(alarms = updated)
+        }
+        target?.let { alarm ->
+            if (_state.value.connectionState == ConnectionState.CONNECTED) {
+                writeNormal(VeryFitCodec.setAlarm(alarm), "V2 Toggle Alarm")
+            }
+        }
+    }
+
+    fun removeAlarm(id: Int) {
+        val existing = _state.value.alarms.find { it.id == id } ?: return
+        _state.update { it.copy(alarms = it.alarms.filterNot { a -> a.id == id }) }
+        if (_state.value.connectionState == ConnectionState.CONNECTED) {
+            writeNormal(VeryFitCodec.setAlarm(existing.copy(enabled = false)), "V2 Disable Alarm")
+        }
+    }
+
+    fun syncWatchNow() {
+        if (_state.value.connectionState != ConnectionState.CONNECTED) {
+            _state.update { it.copy(errorMessage = "Connect to Realme Watch 5 before syncing") }
+            return
+        }
+        v3Buffer.reset()
+        v3ExpectedLen = null
+        _state.update { it.copy(isSyncingWatch = true, errorMessage = null) }
+        writeNormal(VeryFitCodec.buildV2Frame(0x02, 0x05), "V2 Battery")
+        writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_SPORT, v3Seq++), "V3 Sport")
+        writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_HR, v3Seq++), "V3 HR")
+        writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_SPO2, v3Seq++), "V3 SpO2")
+        writeHealth(VeryFitCodec.buildV3HealthSyncRequest(VeryFitCodec.V3_HEALTH_SLEEP, v3Seq++), "V3 Sleep")
+    }
+
+    suspend fun syncToHealthConnect() {
+        _state.update { it.copy(isSyncingHealthConnect = true, lastHealthSyncMessage = null) }
+        val result = healthConnect.syncSnapshot(_state.value.health)
+        _state.update {
+            it.copy(
+                isSyncingHealthConnect = false,
+                lastHealthSyncMessage = result.fold(
+                    onSuccess = { count -> "Synced $count record(s) to Health Connect" },
+                    onFailure = { err -> err.message ?: "Health Connect sync failed" }
+                )
+            )
+        }
+    }
+
+    fun toggleAppFilter(packageName: String) {
+        _state.update { current ->
+            val updated = current.appFilters.map { f ->
+                if (f.packageName == packageName) {
+                    val next = !f.enabled
+                    prefs.edit().putBoolean("filter_$packageName", next).apply()
+                    f.copy(enabled = next)
+                } else f
+            }
+            current.copy(appFilters = updated)
+        }
+    }
+
+    fun forwardNotificationIfEnabled(packageName: String, title: String, body: String) {
+        if (_state.value.connectionState != ConnectionState.CONNECTED) return
+        val filter = _state.value.appFilters.find { it.packageName == packageName } ?: return
+        if (!filter.enabled) return
+        val appType: Byte = when (packageName) {
+            "com.whatsapp" -> 0x08
+            "com.google.android.dialer" -> 0x01
+            "com.google.android.apps.messaging" -> 0x02
+            "org.telegram.messenger" -> 0x0B
+            "com.instagram.android" -> 0x0A
+            "com.google.android.gm" -> 0x03
+            else -> 0x00
+        }
+        sendNotificationToWatch(appType, title, body)
+    }
+
+    fun sendTestNotification() {
+        if (_state.value.connectionState != ConnectionState.CONNECTED) {
+            _state.update { it.copy(errorMessage = "Connect to Realme Watch 5 to send a test alert") }
+            return
+        }
+        sendNotificationToWatch(0x02, "Real-link", "Notification bridge is active.")
+        _state.update { it.copy(statusBanner = "Test notification sent to watch") }
+    }
+
+    private fun sendNotificationToWatch(appType: Byte, title: String, body: String) {
+        val frames = VeryFitCodec.buildNotificationFrames(appType, title, body)
+        frames.forEachIndexed { idx, frame ->
+            writeNormal(frame, "V2 Notice #${idx + 1}")
+        }
+    }
+
+    fun sendCustomHex(hex: String, useHealthChannel: Boolean): Boolean {
+        val bytes = VeryFitCodec.parseHexString(hex) ?: return false
+        val target = if (useHealthChannel) Watch5Uuids.CHAR_HEALTH_WRITE else Watch5Uuids.CHAR_NORMAL_WRITE
+        bleClient.enqueueWrite(target, bytes, "Manual TX")
+        return true
+    }
+
+    fun clearPacketLog() {
+        _state.update { it.copy(packetLog = emptyList()) }
+    }
+
+    private fun handleIncomingPacket(charUuid: UUID, rawBytes: ByteArray) {
+        val decoded = VeryFitCodec.applyXorMask(rawBytes)
+        android.util.Log.d(
+            "Watch5BLE",
+            "DECODED(XOR57): ${decoded.joinToString(" ") { "%02X".format(it) }}"
+        )
+
+        if (charUuid == Watch5Uuids.CHAR_NORMAL_NOTIFY) {
+            if (VeryFitCodec.isV3HeaderStart(decoded)) {
+                v3Buffer.reset()
+                v3Buffer.write(decoded)
+                v3ExpectedLen = VeryFitCodec.expectedV3TotalLength(decoded)
+                tryProcessCompleteV3Buffer()
+                return
+            } else if (v3ExpectedLen != null && decoded.isNotEmpty() && decoded[0] == VeryFitCodec.V3_MAGIC) {
+                v3Buffer.write(decoded, 1, decoded.size - 1)
+                tryProcessCompleteV3Buffer()
+                return
+            }
+
+            VeryFitCodec.parseBatteryInfo(decoded)?.let { batt ->
+                _state.update { it.copy(batteryPercent = batt) }
+                return
+            }
+
+            val info = VeryFitCodec.parseDeviceInfo(decoded) ?: VeryFitCodec.parseDeviceInfo(rawBytes)
+            if (info != null) {
+                _state.update { it.copy(deviceInfo = info, batteryPercent = info.batteryPercent) }
+                return
+            }
+        }
+    }
+
+    private fun tryProcessCompleteV3Buffer() {
+        val expected = v3ExpectedLen ?: return
+        if (v3Buffer.size() < expected) return
+        val fullFrame = v3Buffer.toByteArray()
+        v3Buffer.reset()
+        v3ExpectedLen = null
+
+        val v3 = VeryFitCodec.parseV3Frame(fullFrame) ?: return
+        if (!v3.crcValid || v3.cmd != VeryFitCodec.V3_CMD_HEALTH_SYNC || v3.payload.size < 2) return
+        if (v3.payload[0] != 0x00.toByte()) return
+
+        when (v3.payload[1]) {
+            VeryFitCodec.V3_HEALTH_SPORT -> {
+                VeryFitCodec.parseV3SportPayload(v3.payload)?.let { sport ->
+                    _state.update { current ->
+                        val nextHealth = current.health.copy(
+                            steps = sport.steps,
+                            activeMinutes = sport.activeMinutes,
+                            distanceMeters = sport.distanceMeters,
+                            caloriesKcal = sport.caloriesKcal,
+                            updatedAt = Instant.now()
+                        )
+                        persistHealth(nextHealth)
+                        current.copy(isSyncingWatch = false, health = nextHealth)
+                    }
+                }
+            }
+            VeryFitCodec.V3_HEALTH_HR -> {
+                VeryFitCodec.parseV3HeartRateDetail(v3.payload)?.let { hr ->
+                    _state.update { current ->
+                        val nextHealth = current.health.copy(
+                            heartRateBpm = hr.latestBpm,
+                            restingHeartRateBpm = hr.restingBpm,
+                            minHeartRateBpm = hr.minBpm,
+                            maxHeartRateBpm = hr.maxBpm,
+                            heartRateHistory = hr.history,
+                            updatedAt = Instant.now()
+                        )
+                        persistHealth(nextHealth)
+                        current.copy(isSyncingWatch = false, health = nextHealth)
+                    }
+                }
+            }
+            VeryFitCodec.V3_HEALTH_SPO2 -> {
+                val spo2 = v3.payload.drop(22).map { it.toInt() and 0xFF }.lastOrNull { it in 85..100 }
+                if (spo2 != null) {
+                    _state.update { current ->
+                        val nextHealth = current.health.copy(spo2Percent = spo2, updatedAt = Instant.now())
+                        persistHealth(nextHealth)
+                        current.copy(isSyncingWatch = false, health = nextHealth)
+                    }
+                }
+            }
+            VeryFitCodec.V3_HEALTH_SLEEP -> {
+                _state.update { it.copy(isSyncingWatch = false) }
+            }
+        }
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
+        val cn = ComponentName(context, WatchNotificationService::class.java).flattenToString()
+        return enabled.contains(cn)
+    }
+
+    companion object {
+        @Volatile
+        private var instance: Watch5Repository? = null
+
+        fun getInstance(context: Context): Watch5Repository {
+            return instance ?: synchronized(this) {
+                instance ?: Watch5Repository(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}

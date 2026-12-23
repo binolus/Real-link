@@ -1,0 +1,126 @@
+package com.watch5.link.protocol
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+
+class VeryFitCodecTest {
+
+    @Test
+    fun crc16MatchesStandardCcittFalseVector() {
+        // Standard CRC-16/CCITT-FALSE ("123456789") = 0x29B1
+        val input = "123456789".toByteArray(Charsets.US_ASCII)
+        assertEquals(0x29B1, VeryFitCrc16.compute(input))
+    }
+
+    @Test
+    fun v3FrameRoundTripValidatesHeaderLengthAndCrc() {
+        val payload = byteArrayOf(VeryFitCodec.V3_HEALTH_HR, 0x01)
+        val raw = VeryFitCodec.buildV3Frame(cmd = VeryFitCodec.V3_CMD_HEALTH_SYNC, seq = 7, payload = payload)
+
+        assertEquals(VeryFitCodec.V3_MAGIC, raw[0])
+        assertArrayEquals(VeryFitCodec.V3_PREAMBLE, raw.copyOfRange(1, 5))
+
+        val parsed = VeryFitCodec.parseV3Frame(raw)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.crcValid)
+        assertEquals(VeryFitCodec.V3_CMD_HEALTH_SYNC, parsed.cmd)
+        assertEquals(7, parsed.seq)
+        assertArrayEquals(payload, parsed.payload)
+    }
+
+    @Test
+    fun v3FrameDetectsCorruptedCrc() {
+        val raw = VeryFitCodec.buildV3HealthSizesRequest(seq = 3)
+        raw[raw.lastIndex] = (raw[raw.lastIndex].toInt() xor 0xFF).toByte()
+        val parsed = VeryFitCodec.parseV3Frame(raw)
+        assertNotNull(parsed)
+        assertEquals(false, parsed!!.crcValid)
+    }
+
+    @Test
+    fun v2SetTimeEncodesLittleEndianYearAndFields() {
+        val dt = ZonedDateTime.of(2026, 12, 23, 10, 30, 45, 0, ZoneOffset.UTC)
+        val frame = VeryFitCodec.setTime(dt)
+        assertEquals(VeryFitCodec.V2_FRAME_SIZE, frame.size)
+        assertEquals(VeryFitCodec.CMD_SET_CONFIG, frame[0])
+        assertEquals(0x01.toByte(), frame[1])
+        val year = (frame[2].toInt() and 0xFF) or ((frame[3].toInt() and 0xFF) shl 8)
+        assertEquals(2026, year)
+        assertEquals(12, frame[4].toInt())
+        assertEquals(23, frame[5].toInt())
+        assertEquals(10, frame[6].toInt())
+        assertEquals(30, frame[7].toInt())
+        assertEquals(45, frame[8].toInt())
+    }
+
+    @Test
+    fun parseLiveDataExtractsStepsCaloriesDistanceAndActiveMinutes() {
+        val buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(VeryFitCodec.CMD_GET_INFO)
+        buf.put(0xA0.toByte())
+        buf.putInt(6420)
+        buf.putInt(315)
+        buf.putInt(4850)
+        buf.putInt(2700) // 45 mins
+        buf.put(74.toByte()) // 74 bpm
+        val parsed = VeryFitCodec.parseLiveData(buf.array())
+        assertNotNull(parsed)
+        assertEquals(6420, parsed!!.steps)
+        assertEquals(315, parsed.caloriesKcal)
+        assertEquals(4850, parsed.distanceMeters)
+        assertEquals(45, parsed.activeMinutes)
+        assertEquals(74, parsed.heartRateBpm)
+    }
+
+    @Test
+    fun parseHexStringHandlesWhitespaceAndRejectsOddLength() {
+        assertArrayEquals(byteArrayOf(0x02, 0x01, 0xFF.toByte()), VeryFitCodec.parseHexString("02 01 FF"))
+        assertNull(VeryFitCodec.parseHexString("02 1"))
+    }
+
+    @Test
+    fun xor57DecodesLiveRealmeWatch5Packets() {
+        val rawAuth = VeryFitCodec.parseHexString("53 52 57 57")!!
+        assertArrayEquals(byteArrayOf(0x04, 0x05, 0x00, 0x00), VeryFitCodec.applyXorMask(rawAuth))
+        // Live captured V3 STOP frame from Realme Watch 5 (28 bytes, CRC16 = 0xB283)
+        val liveV3Stop = VeryFitCodec.parseHexString(
+            "33 DA AD DA AD 01 19 00 04 00 40 00 01 03 01 00 00 06 02 2B 00 00 00 00 00 00 83 B2"
+        )!!
+        val parsed = VeryFitCodec.parseV3Frame(liveV3Stop)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.crcValid)
+        assertEquals(0x0004, parsed.cmd)
+        assertEquals(0x0040, parsed.seq)
+        assertEquals(0x01.toByte(), parsed.payload[0])
+        assertEquals(VeryFitCodec.V3_HEALTH_HR, parsed.payload[1])
+    }
+
+    @Test
+    fun parseV3SportPayloadDecodesLiveRealmeWatch5Steps() {
+        // Live captured payload header from Realme Watch 5 dtype=0x08 (141 steps, 300s active = 5m, 71m distance)
+        val payload = VeryFitCodec.parseHexString(
+            "00 08 01 00 00 2B 00 24 00 AE 01 00 00 00 00 EA 07 0C 17 00 00 0F 8D 00 00 00 2C 01 00 00 47 00 00 00 00 00 00 00"
+        )!!
+        val sport = VeryFitCodec.parseV3SportPayload(payload)
+        assertNotNull(sport)
+        assertEquals(141, sport!!.steps)
+        assertEquals(5, sport.activeMinutes)
+        assertEquals(71, sport.distanceMeters)
+        assertEquals(0, sport.caloriesKcal)
+    }
+
+    @Test
+    fun githubVersionComparisonDetectsNewerReleases() {
+        assertTrue(com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.2.0", "0.1.0"))
+        assertTrue(com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.1.1", "0.1.0"))
+        assertEquals(false, com.watch5.link.update.GitHubUpdateChecker.isRemoteVersionNewer("v0.1.0", "0.1.0"))
+    }
+}

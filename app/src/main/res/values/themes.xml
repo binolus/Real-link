@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.Watch5Link" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

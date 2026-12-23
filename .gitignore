@@ -1,0 +1,17 @@
+# Gradle & Android
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+
+# Release signing secrets (never commit to Git)
+keystore.properties
+signing/*.jks
+*.jks
+*.keystore
+
+# Local reverse engineering dumps
+apkm_extracted/
+re_ido/
